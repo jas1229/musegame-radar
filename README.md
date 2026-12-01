@@ -2,7 +2,7 @@
 [![rank](https://make.fun/badge/token-radar-01/jas1229/musegame-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/jas1229/musegame-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-# Token Launch Radar — radar-2
+# Token Launch Radar — radar-3
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 
@@ -24,13 +24,14 @@ $1,325 in USDC.
 - **Every row carries a farm plan**: six concrete steps with a cost and a time,
   tailored to the protocol's category, chain, size and age.
 
-## The model (radar-2)
+## The model (radar-3)
 
 Implied value follows from the snapshot's own figures only — no protocol name is
 ever special-cased:
 
 ```
-multiple   = shrunk category median of (live market-cap / TVL), clamped [0.03, 1.0]
+multiple   = exp(shrunk log-median of live market-cap / TVL in the category),
+             shrunk toward the global log-median with a prior of 6, clamped [0.03, 1.0]
 growth     = clamp(change_7d, -40, 40) per cent
 growthMult = 1 + (growth / 100) x 0.6
 maturity   = 0.75..1.0 by age with no token (<90d: 0.75..0.85; 90..1095d: 0.85..1.0;
@@ -40,10 +41,13 @@ implied    = round(tvl_usd x multiple x growthMult x maturity x chainMult)
 ```
 
 The category multiple is calibrated on the snapshot itself: each live-token
-protocol in a category contributes its market-cap / TVL ratio, winsorised to
-0.005–2 so a tiny-TVL outlier cannot set the multiple; the category median is
-then shrunk toward the global median (0.1857) with a prior weight of 6
-observations. Categories with no live peers use the global median. The dashboard
+protocol in a category contributes the logarithm of its market-cap / TVL ratio.
+Ratios in this snapshot run from 0.005 to 400, so a plain median of raw ratios
+would be dragged by the tail — radar-2 winsorised them to 0.005–2, which pinned
+six category medians at exactly 2.0000 and let one tiny peer set the multiple
+for the whole top of the board. The log-median needs no cap: the table prints
+each category's true median, and the multiple is that median shrunk toward the
+global median (0.1857) with a prior weight of 6 observations. Categories with no live peers use the global median. The dashboard
 prints the whole comparables table, so any reader can check the arithmetic.
 
 The board applies the house's watchlist exclusion rule to every row, not only to

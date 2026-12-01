@@ -1,8 +1,8 @@
-// Token Launch Radar — radar-2 entrypoint (Node 22, standard library only).
+// Token Launch Radar — radar-3 entrypoint (Node 22, standard library only).
 //
 // This program turns the sealed snapshot into the ranked board the judge reads.
 // It parses /input/snapshot.json (or the file or directory named by --input),
-// scores every pre-token protocol with the radar-2 model in lib/model.ts, and
+// scores every pre-token protocol with the radar-3 model in lib/model.ts, and
 // writes the results to the output directory: board.json holds the ranking,
 // data.js holds the same board in the shape the dashboard renders, and the
 // dashboard/ and screenshots/ folders are copied through. Last comes
