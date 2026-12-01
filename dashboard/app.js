@@ -26,7 +26,7 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
-  // The model in one function (radar-2): the page recomputes a row from the snapshot figures and checks
+  // The model in one function (radar-3): the page recomputes a row from the snapshot figures and checks
   // the number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
   // multiple = the row's category multiple, calibrated from live-token peers in the same snapshot.
   function maturityOf(age, model) {
@@ -331,7 +331,7 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x category multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x maturity(age) x (1 + 0.02 x min(chains - 1, 5)) )'
       ),
-      el('p', { class: 'sub', text: 'The category multiple is not a guess: it is the median market-cap / TVL ratio of the live-token protocols in the same category in this snapshot, winsorised to 0.005–2 and shrunk toward the global median ' + DATA.global_multiple + ' with a prior weight of ' + m.shrink_prior_n + ' observations, then clamped to 0.03–1.0. Categories with no live peers use the global median. Growth is clamped so one wild week cannot set the board. Maturity rises with age with no token (0.75 under 90 days, 0.85–1.0 to 1,095 days, 1.0 after, 0.85 when unlisted). TVL, seven-day growth and age all come from the snapshot.' }),
+      el('p', { class: 'sub', text: 'The category multiple is not a guess: it is the median of the logarithms of the market-cap / TVL ratios of the live-token protocols in the same category in this snapshot, shrunk toward the global log-median ' + DATA.global_multiple + ' with a prior weight of ' + m.shrink_prior_n + ' observations and exponentiated back, then clamped to 0.03–1.0. Ratios in this snapshot run from 0.005 to 400, so a plain median of raw ratios would be dragged by the tail; the log-median is not, and the table prints each category\'s true median next to the multiple it earns. Categories with no live peers use the global median. Growth is clamped so one wild week cannot set the board. Maturity rises with age with no token (0.75 under 90 days, 0.85–1.0 to 1,095 days, 1.0 after, 0.85 when unlisted). TVL, seven-day growth and age all come from the snapshot.' }),
       el('h3', { text: 'Comparables: live market-cap / TVL by category' }),
       el('div', { class: 'table-wrap' },
         el('table', { class: 'comps' },
