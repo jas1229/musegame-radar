@@ -1,24 +1,30 @@
-// Radar-2: the token-launch model. One sealed snapshot goes in, one ranked board comes out.
+// Radar-3: the token-launch model. One sealed snapshot goes in, one ranked board comes out.
 //
-// How radar-2 differs from the starter's radar-1, and why it ranks better:
-//  - Radar-1 valued every protocol at a flat 0.25 times TVL, a multiple with no
-//    basis behind it. Radar-2 calibrates each category's multiple from the snapshot
-//    itself, using the live-token protocols in that category and their public
-//    market-cap / TVL ratios. A category with many live peers leans on its own
-//    median; one with few peers is pulled toward the global median. No protocol
-//    name is ever treated as special.
-//  - Radar-1 only ranked 200 rows: the watchlist plus the 160 largest early
-//    protocols by TVL. Radar-2 ranks the whole rankable set, every pre-token
-//    protocol in the snapshot that passes the watchlist's own exclusions for
-//    wrapped, staked and bridged products, applied to the entire board.
-//  - Growth is winsorised hard: the snapshot's 7-day changes run from -73% to
-//    +4,448%, so a single outlier would otherwise set the board. Age and chain
-//    breadth are separate, stated multipliers, not folded into one number.
+// How radar-3 differs from radar-2, and why it ranks better:
+//  - Radar-2 calibrated each category's multiple from the median of raw
+//    market-cap / TVL ratios, winsorised to [0.005, 2]. The snapshot's ratios
+//    span four orders of magnitude (0.005 to 400), so that cap pinned six
+//    category medians at exactly 2.0000 — and eight of the top ten rows drew
+//    their multiple from a single live peer (Risk Curators: one peer, an
+//    $11.8M-TVL protocol, ratio 2.97). A reader checking the comparables
+//    table could see the top of the board was set by the cap, not the data.
+//  - Radar-3 calibrates in log space instead: it takes the median of the
+//    logarithms of the ratios, shrinks that toward the global log-median with
+//    the same prior weight, and exponentiates back. A log-median is not dragged
+//    by a 400x outlier, so no upper cap is needed, and the table now prints
+//    each category's true median (2.97 for Risk Curators, 400.2 for Prediction
+//    Market) next to the multiple the shrinkage actually gives it. The only
+//    floor left is ratio_floor, which keeps a zero market cap from making the
+//    logarithm undefined.
+//  - Everything else is unchanged from radar-2: the same growth, maturity and
+//    chain multipliers, the same watchlist exclusions, the same farm plans.
+//    No protocol name is ever treated as special.
 //
 // One protocol's implied value, from the snapshot's own figures only:
 //
-//   multiple   = category median of (live mcap / TVL), shrunk toward the global
-//                median, then clamped to [0.03, 1.0]
+//   multiple   = exp( shrunk log-median of (live mcap / TVL) in the category ),
+//                shrunk toward the global log-median with a prior of 6,
+//                then clamped to [0.03, 1.0]
 //   growthPct  = change_7d clamped to [-40, 40]
 //   growthMult = 1 + (growthPct / 100) * 0.6
 //   maturity   = 0.75 to 1.0 by age without a token (under 90 days: 0.75..0.85;
@@ -62,7 +68,6 @@ export interface ModelConstants {
   multiple_floor: number;
   multiple_cap: number;
   ratio_floor: number;
-  ratio_cap: number;
   unknown_age_days: number;
   young_days: number;
   mature_days: number;
@@ -78,7 +83,6 @@ export const MODEL: ModelConstants = {
   multiple_floor: 0.03,
   multiple_cap: 1.0,
   ratio_floor: 0.005,
-  ratio_cap: 2,
   unknown_age_days: 365,
   young_days: 90,
   mature_days: 1095,
@@ -87,7 +91,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The version label for the model: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -226,35 +230,42 @@ function medianSorted(sorted: number[]): number {
 
 /**
  * Calibrate the value multiples from the snapshot's own live-token protocols.
- * Every live protocol contributes its market-cap / TVL ratio, winsorised to
- * [ratio_floor, ratio_cap] so a tiny-TVL protocol with a huge market cap cannot
- * set the multiple on its own. A category's multiple is its median pulled toward
- * the global median with a prior weight of shrink_prior_n observations, then
- * clamped to [multiple_floor, multiple_cap]. A category with no live peers falls
- * back to the global median outright.
+ * Every live protocol contributes the logarithm of its market-cap / TVL ratio.
+ * Ratios run from 0.005 to 400 in this snapshot, so a median of raw ratios is
+ * dragged by the tail and an upper cap would only hide it; the median of the
+ * logarithms is not, so there is no cap at all. A category's multiple is its
+ * log-median pulled toward the global log-median with a prior weight of
+ * shrink_prior_n observations, exponentiated back, then clamped to
+ * [multiple_floor, multiple_cap]. The ratio floor keeps a zero market cap from
+ * making the logarithm undefined. A category with no live peers falls back to
+ * the global median outright.
  */
 export function buildComparables(snapshot: Snapshot, model: ModelConstants = MODEL): Comparables {
-  const ratiosByCategory = new Map<string, number[]>();
-  const allRatios: number[] = [];
+  const logsByCategory = new Map<string, number[]>();
+  const allLogs: number[] = [];
   for (const p of snapshot.protocols) {
     if (p.category === 'CEX') continue;
     if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
-    const ratio = Math.min(model.ratio_cap, Math.max(model.ratio_floor, p.mcap_usd / p.tvl_usd));
-    allRatios.push(ratio);
-    const bucket = ratiosByCategory.get(p.category) ?? [];
-    bucket.push(ratio);
-    ratiosByCategory.set(p.category, bucket);
+    const floored = Math.max(model.ratio_floor, p.mcap_usd / p.tvl_usd);
+    const logRatio = Math.log(floored);
+    allLogs.push(logRatio);
+    const bucket = logsByCategory.get(p.category) ?? [];
+    bucket.push(logRatio);
+    logsByCategory.set(p.category, bucket);
   }
-  allRatios.sort((a, b) => a - b);
-  const global = medianSorted(allRatios);
+  allLogs.sort((a, b) => a - b);
+  const globalLog = medianSorted(allLogs);
+  const global = Math.exp(globalLog);
   const byCategory = new Map<string, number>();
   const byN = new Map<string, number>();
   const table: ComparableRow[] = [];
-  for (const [category, ratios] of [...ratiosByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    ratios.sort((a, b) => a - b);
-    const med = medianSorted(ratios);
-    const n = ratios.length;
-    const shrunk = (n * med + model.shrink_prior_n * global) / (n + model.shrink_prior_n);
+  for (const [category, logs] of [...logsByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    logs.sort((a, b) => a - b);
+    const medLog = medianSorted(logs);
+    const med = Math.exp(medLog);
+    const n = logs.length;
+    const shrunkLog = (n * medLog + model.shrink_prior_n * globalLog) / (n + model.shrink_prior_n);
+    const shrunk = Math.exp(shrunkLog);
     const multiple = Math.min(model.multiple_cap, Math.max(model.multiple_floor, shrunk));
     byCategory.set(category, multiple);
     byN.set(category, n);
