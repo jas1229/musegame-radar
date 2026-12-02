@@ -1,13 +1,15 @@
-// Token Launch Radar — radar-3 entrypoint (Node 22, standard library only).
+// Token Launch Radar — radar-4 entrypoint (Node 22, standard library only).
 //
 // This program turns the sealed snapshot into the ranked board the judge reads.
 // It parses /input/snapshot.json (or the file or directory named by --input),
-// scores every pre-token protocol with the radar-3 model in lib/model.ts, and
-// writes the results to the output directory: board.json holds the ranking,
-// data.js holds the same board in the shape the dashboard renders, and the
-// dashboard/ and screenshots/ folders are copied through. Last comes
-// dossier.json, the summary the judge reads, built with the vendored
-// make.fun library from the finished output directory.
+// fits the radar-4 value model on the snapshot's own live-token protocols,
+// validates it in 5 folds against the category-median model it replaces,
+// scores every pre-token protocol, and writes the results to the output
+// directory: board.json holds the ranking, data.js holds the same board in
+// the shape the dashboard renders, and the dashboard/ and screenshots/
+// folders are copied through. Last comes dossier.json, the summary the judge
+// reads, built with the vendored make.fun library from the finished output
+// directory.
 //
 // The dashboard is a static page (dashboard/index.html, dashboard/app.css and
 // dashboard/app.js) with no framework and no network calls: it reads data.js,
@@ -101,4 +103,5 @@ fs.writeFileSync(join(outputDir, 'dossier.json'), makeDossier(outputDir, dossier
 
 const firstLine = `token radar: ${snap.protocols.length} protocols, ${snap.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n`;
 const secondLine = `token radar: wrote ${join(outputDir, 'board.json')}, ${join(outputDir, 'data.js')}, ${join(outputDir, 'dashboard')} (3 files), ${join(outputDir, 'screenshots')} (${shots.length} images) and ${join(outputDir, 'dossier.json')}\n`;
-process.stdout.write(firstLine + secondLine);
+const thirdLine = `token radar: radar-4 fitted on ${radar.fitted.n_peers} live peers, held-out median error x${radar.fitted.validation[2]!.factor} vs radar-3 x${radar.fitted.validation[0]!.factor}\n`;
+process.stdout.write(firstLine + secondLine + thirdLine);
