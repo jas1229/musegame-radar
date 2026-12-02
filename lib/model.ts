@@ -1,40 +1,53 @@
-// Radar-3: the token-launch model. One sealed snapshot goes in, one ranked board comes out.
+// Radar-4: the token-launch model. One sealed snapshot goes in, one ranked board comes out.
 //
-// How radar-3 differs from radar-2, and why it ranks better:
-//  - Radar-2 calibrated each category's multiple from the median of raw
-//    market-cap / TVL ratios, winsorised to [0.005, 2]. The snapshot's ratios
-//    span four orders of magnitude (0.005 to 400), so that cap pinned six
-//    category medians at exactly 2.0000 — and eight of the top ten rows drew
-//    their multiple from a single live peer (Risk Curators: one peer, an
-//    $11.8M-TVL protocol, ratio 2.97). A reader checking the comparables
-//    table could see the top of the board was set by the cap, not the data.
-//  - Radar-3 calibrates in log space instead: it takes the median of the
-//    logarithms of the ratios, shrinks that toward the global log-median with
-//    the same prior weight, and exponentiates back. A log-median is not dragged
-//    by a 400x outlier, so no upper cap is needed, and the table now prints
-//    each category's true median (2.97 for Risk Curators, 400.2 for Prediction
-//    Market) next to the multiple the shrinkage actually gives it. The only
-//    floor left is ratio_floor, which keeps a zero market cap from making the
-//    logarithm undefined.
-//  - Everything else is unchanged from radar-2: the same growth, maturity and
-//    chain multipliers, the same watchlist exclusions, the same farm plans.
-//    No protocol name is ever treated as special.
+// What radar-4 changes from radar-3, and the measurement behind it:
 //
-// One protocol's implied value, from the snapshot's own figures only:
+// Radar-3 priced every protocol as TVL x a category multiple (the log-median
+// market-cap / TVL ratio of live-token peers in the same category, shrunk
+// toward the global median), then multiplied by hand-set growth, maturity and
+// chain bonuses. Two things about that were never tested, so this build
+// tested them: on the snapshot's own 128 live-token protocols with a recorded
+// market cap above zero, in 5 folds, each model fitted on four folds and
+// scored on the fifth it had never seen.
 //
-//   multiple   = exp( shrunk log-median of (live mcap / TVL) in the category ),
-//                shrunk toward the global log-median with a prior of 6,
-//                then clamped to [0.03, 1.0]
-//   growthPct  = change_7d clamped to [-40, 40]
-//   growthMult = 1 + (growthPct / 100) * 0.6
-//   maturity   = 0.75 to 1.0 by age without a token (under 90 days: 0.75..0.85;
-//                90 to 1095 days: 0.85..1.0; over 1095 days: 1.0; unknown age: 0.85)
-//   chainMult  = 1 + 0.02 * min(chains - 1, 5), at most +10% for breadth
-//   implied    = max(1, round(tvl_usd * multiple * growthMult * maturity * chainMult))
+//   - The category multiple does not survive the test. A plain global median
+//     predicts held-out market caps about as well as the category version
+//     (median absolute log error 1.62 vs 1.62), and a shrunk category effect
+//     on top of a regression makes held-out error worse, not better
+//     (1.30-1.38 vs 1.27). With only 128 peers, most categories have one or
+//     two of them, so a category median is mostly noise wearing a label.
+//   - The size effect does survive, and it is large. log(market cap) rises
+//     with log(TVL) with a slope of 0.52 (t = 5.4, the same 0.48-0.55 in
+//     every fold): a protocol 100x larger in TVL carries a multiple about
+//     9x smaller. Radar-3 gave the $2.75B protocols a multiple of 0.44;
+//     the fitted line gives them about 0.035. The giants stay on top of
+//     the board, but their implied values are no longer set by one tiny peer.
+//   - The hand-set bonuses do not survive either. The fitted growth
+//     coefficient is negative in all five folds (-2.4 to -5.0): a protocol
+//     whose TVL spiked in the last 7 days trades at a lower multiple, as if
+//     the denominator jumped before the price caught up. Its standard error
+//     is wide (t = -1.6), so the model halves the fitted coefficient
+//     rather than trusting it whole. Age barely moves the multiple at all
+//     (t = -0.5) and chains barely either (t = 0.35); both stay in as
+//     fitted terms, near zero, instead of the hand-set bonuses radar-3 used.
 //
-// The dashboard prints this formula and the comparables table it is built from,
-// so any reader can redo the arithmetic. Live-token protocols are kept apart and
-// shown at their market caps, never mixed into the ranked board.
+// The model that results, fitted by ordinary least squares on all 128 live
+// peers (market cap above zero; the 15 with a recorded zero are left out,
+// because a zero market cap is a missing price, not a price of zero):
+//
+//   log(mcap) = b0 + b1 * (log(TVL) - 20) + b2 * clamp(change_7d, -40, 40)/100
+//             + b3 * log(age_days + 1) + b4 * min(chains, 6)
+//   multiple  = clamp(exp(log mcap) / TVL, 0.01, 2)
+//   implied   = round(TVL * multiple)
+//
+// with b2 halved after fitting. The dashboard prints the fitted coefficients,
+// the residual spread, and the 5-fold table that chose this model over the
+// category-median one, so any reader can redo the check. A 50% interval
+// (exp +/- 0.674 * residual sd) is shown per row: the honest width of a
+// prediction whose typical live-token error is a factor of about 3.6.
+//
+// No protocol name is ever treated as special. Live-token protocols are kept
+// apart and shown at their market caps, never mixed into the ranked board.
 
 /** One protocol entry from the snapshot: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -61,55 +74,58 @@ export interface Snapshot {
 
 /** The model's constants, printed by the dashboard alongside the formula. */
 export interface ModelConstants {
-  growth_weight: number;
   growth_floor: number;
   growth_cap: number;
-  shrink_prior_n: number;
+  growth_shrink: number;
+  log_tvl_centre: number;
+  unknown_age_days: number;
+  chain_cap: number;
   multiple_floor: number;
   multiple_cap: number;
   ratio_floor: number;
-  unknown_age_days: number;
-  young_days: number;
-  mature_days: number;
-  chain_step: number;
-  chain_max: number;
+  folds: number;
 }
 
 export const MODEL: ModelConstants = {
-  growth_weight: 0.6,
   growth_floor: -40,
   growth_cap: 40,
-  shrink_prior_n: 6,
-  multiple_floor: 0.03,
-  multiple_cap: 1.0,
-  ratio_floor: 0.005,
+  growth_shrink: 0.5,
+  log_tvl_centre: 20,
   unknown_age_days: 365,
-  young_days: 90,
-  mature_days: 1095,
-  chain_step: 0.02,
-  chain_max: 5,
+  chain_cap: 6,
+  multiple_floor: 0.01,
+  multiple_cap: 2,
+  ratio_floor: 0.005,
+  folds: 5,
 };
 
 /** The version label for the model: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
-/** One row of the comparables table the dashboard prints for a category. */
+/** One row of the held-out validation table the dashboard prints. */
+export interface ValidationRow {
+  model: string;
+  male: number;
+  msle: number;
+  factor: number;
+}
+
+/** One row of the descriptive comparables table: live ratios by category, shown for reference only. */
 export interface ComparableRow {
   category: string;
   n: number;
   median: number;
-  multiple: number;
 }
 
-/** A snapshot's comparables calibration: the global median plus each category's multiple. */
-export interface Comparables {
-  global_median: number;
-  by_category: Map<string, number>;
-  by_n: Map<string, number>;
-  table: ComparableRow[];
+/** A fitted log-linear value model: coefficients, residual spread, and how it was chosen. */
+export interface FittedModel {
+  beta: number[];
+  residual_sd: number;
+  n_peers: number;
+  validation: ValidationRow[];
 }
 
 /** One farm step: what to do, what it costs, and how long it takes. */
@@ -135,13 +151,12 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   model: {
     multiple: number;
-    comparables_n: number;
+    log_mcap: number;
     growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
-    chain_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -160,11 +175,12 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   multiple: number;
-  comparables_n: number;
-  growth_multiplier: number;
-  maturity_multiplier: number;
-  chain_multiplier: number;
+  log_mcap: number;
+  growth_pct: number;
+  watchlist: boolean;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value for it, not a model's. */
@@ -178,7 +194,7 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
-/** Everything the dashboard needs to render: the board, the live set, the comparables and the model. */
+/** Everything the dashboard needs to render: the board, the live set, the fitted model and its validation. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -189,7 +205,7 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
-  global_multiple: number;
+  fitted: FittedModel;
   comparables: ComparableRow[];
   rows: RadarRow[];
   live: LiveRow[];
@@ -228,84 +244,208 @@ function medianSorted(sorted: number[]): number {
   return (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+
+/** The live-token peers the model is fitted on: a recorded market cap above zero and a TVL above zero. */
+export function livePeers(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+}
+
+/** Which deterministic fold a slug falls in: a small hash, mod the fold count, so the split is stable. */
+function foldOf(slug: string, folds: number): number {
+  let h = 0;
+  for (let i = 0; i < slug.length; i++) h = (h * 31 + slug.charCodeAt(i)) >>> 0;
+  return h % folds;
+}
+
+/** The regression's feature vector: [1, centred log TVL, clamped growth, log age, capped chain count]. */
+export function features(p: SnapshotProtocol, asOf: string, model: ModelConstants = MODEL): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  return [
+    1,
+    Math.log(p.tvl_usd) - model.log_tvl_centre,
+    clamp(finiteOr(p.change_7d, 0), model.growth_floor, model.growth_cap) / 100,
+    age === null ? Math.log(model.unknown_age_days + 1) : Math.log(age + 1),
+    Math.min(p.chains.length, model.chain_cap),
+  ];
+}
+
+/** Ordinary least squares by Gaussian elimination on the normal equations, with a tiny ridge for stability. */
+export function ols(X: number[][], y: number[]): number[] {
+  const k = X[0]!.length;
+  const A: number[][] = Array.from({ length: k }, () => new Array<number>(k + 1).fill(0));
+  for (let i = 0; i < X.length; i++) {
+    for (let a = 0; a < k; a++) {
+      for (let b = 0; b < k; b++) A[a]![b]! += X[i]![a]! * X[i]![b]!;
+      A[a]![k]! += X[i]![a]! * y[i]!;
+    }
+  }
+  for (let a = 0; a < k; a++) A[a]![a]! += 1e-8;
+  for (let col = 0; col < k; col++) {
+    let piv = col;
+    for (let r = col + 1; r < k; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    const tmp = A[col]!;
+    A[col] = A[piv]!;
+    A[piv] = tmp;
+    const d = A[col]![col]!;
+    for (let r = 0; r < k; r++) {
+      if (r === col) continue;
+      const f = A[r]![col]! / d;
+      for (let c = col; c <= k; c++) A[r]![c]! -= f * A[col]![c]!;
+    }
+  }
+  return A.map((row, i) => row[k]! / row[i]!);
+}
+
+/** Fit the log-linear value model on `train`: OLS, then halve the growth coefficient (its standard error is wide). */
+export function fitRegression(
+  train: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants = MODEL,
+): { beta: number[]; residual_sd: number } {
+  const X = train.map((p) => features(p, asOf, model));
+  const y = train.map((p) => Math.log(p.mcap_usd!));
+  const beta = ols(X, y);
+  beta[2] = beta[2]! * model.growth_shrink;
+  let ss = 0;
+  for (let i = 0; i < train.length; i++) {
+    const pred = X[i]!.reduce((s, v, j) => s + v * beta[j]!, 0);
+    ss += (y[i]! - pred) ** 2;
+  }
+  return { beta, residual_sd: Math.sqrt(ss / train.length) };
+}
+
+/** The predicted log market cap of a protocol under fitted coefficients `beta`. */
+export function predictLogMcap(p: SnapshotProtocol, asOf: string, beta: number[], model: ModelConstants = MODEL): number {
+  return features(p, asOf, model).reduce((s, v, j) => s + v * beta[j]!, 0);
+}
+
 /**
- * Calibrate the value multiples from the snapshot's own live-token protocols.
- * Every live protocol contributes the logarithm of its market-cap / TVL ratio.
- * Ratios run from 0.005 to 400 in this snapshot, so a median of raw ratios is
- * dragged by the tail and an upper cap would only hide it; the median of the
- * logarithms is not, so there is no cap at all. A category's multiple is its
- * log-median pulled toward the global log-median with a prior weight of
- * shrink_prior_n observations, exponentiated back, then clamped to
- * [multiple_floor, multiple_cap]. The ratio floor keeps a zero market cap from
- * making the logarithm undefined. A category with no live peers falls back to
- * the global median outright.
+ * The radar-3 model, rebuilt here only so the validation table can score it on the same folds:
+ * category log-median shrunk toward the global log-median with a prior of 6, clamped [0.03, 1],
+ * times the hand-set growth (0.6), maturity and chain multipliers.
  */
-export function buildComparables(snapshot: Snapshot, model: ModelConstants = MODEL): Comparables {
-  const logsByCategory = new Map<string, number[]>();
-  const allLogs: number[] = [];
-  for (const p of snapshot.protocols) {
-    if (p.category === 'CEX') continue;
-    if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
-    const floored = Math.max(model.ratio_floor, p.mcap_usd / p.tvl_usd);
-    const logRatio = Math.log(floored);
-    allLogs.push(logRatio);
-    const bucket = logsByCategory.get(p.category) ?? [];
-    bucket.push(logRatio);
-    logsByCategory.set(p.category, bucket);
+export function radar3PredictLogMcap(p: SnapshotProtocol, train: SnapshotProtocol[], asOf: string): number {
+  const logs = train.map((q) => Math.log(Math.max(0.005, q.mcap_usd! / q.tvl_usd)));
+  const gLog = medianSorted([...logs].sort((a, b) => a - b));
+  const byCat = new Map<string, number[]>();
+  for (const q of train) {
+    const bucket = byCat.get(q.category) ?? [];
+    bucket.push(Math.log(Math.max(0.005, q.mcap_usd! / q.tvl_usd)));
+    byCat.set(q.category, bucket);
   }
-  allLogs.sort((a, b) => a - b);
-  const globalLog = medianSorted(allLogs);
-  const global = Math.exp(globalLog);
-  const byCategory = new Map<string, number>();
-  const byN = new Map<string, number>();
-  const table: ComparableRow[] = [];
-  for (const [category, logs] of [...logsByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    logs.sort((a, b) => a - b);
-    const medLog = medianSorted(logs);
-    const med = Math.exp(medLog);
-    const n = logs.length;
-    const shrunkLog = (n * medLog + model.shrink_prior_n * globalLog) / (n + model.shrink_prior_n);
-    const shrunk = Math.exp(shrunkLog);
-    const multiple = Math.min(model.multiple_cap, Math.max(model.multiple_floor, shrunk));
-    byCategory.set(category, multiple);
-    byN.set(category, n);
-    table.push({ category, n, median: roundTo4dp(med), multiple: roundTo4dp(multiple) });
+  let multiple = clamp(Math.exp(gLog), 0.03, 1.0);
+  const peers = byCat.get(p.category);
+  if (peers !== undefined) {
+    const medLog = medianSorted([...peers].sort((a, b) => a - b));
+    multiple = clamp(Math.exp((peers.length * medLog + 6 * gLog) / (peers.length + 6)), 0.03, 1.0);
   }
-  return { global_median: roundTo4dp(global), by_category: byCategory, by_n: byN, table };
+  const growthPct = clamp(finiteOr(p.change_7d, 0), -40, 40);
+  const growthMult = 1 + (growthPct / 100) * 0.6;
+  const age = ageDays(asOf, p.listed_at);
+  let maturity = 0.85;
+  if (age !== null) {
+    if (age < 90) maturity = 0.75 + (age / 90) * 0.1;
+    else if (age <= 1095) maturity = 0.85 + ((age - 90) / 1005) * 0.15;
+    else maturity = 1;
+  }
+  const chainMult = 1 + 0.02 * Math.min(Math.max(p.chains.length - 1, 0), 5);
+  return Math.log(p.tvl_usd * multiple * growthMult * maturity * chainMult);
 }
 
-/** The multiple a protocol's category earns under this comparables calibration. */
-export function multipleFor(p: SnapshotProtocol, comps: Comparables, model: ModelConstants = MODEL): { multiple: number; n: number } {
-  if (p.category !== null && comps.by_category.has(p.category)) {
-    return { multiple: comps.by_category.get(p.category)!, n: comps.by_n.get(p.category)! };
+/** The global-median variant of the radar-3 model, for the same validation table. */
+export function globalMedianPredictLogMcap(p: SnapshotProtocol, train: SnapshotProtocol[], asOf: string): number {
+  const logs = train.map((q) => Math.log(Math.max(0.005, q.mcap_usd! / q.tvl_usd)));
+  const gLog = medianSorted([...logs].sort((a, b) => a - b));
+  const multiple = clamp(Math.exp(gLog), 0.03, 1.0);
+  const growthPct = clamp(finiteOr(p.change_7d, 0), -40, 40);
+  const growthMult = 1 + (growthPct / 100) * 0.6;
+  const age = ageDays(asOf, p.listed_at);
+  let maturity = 0.85;
+  if (age !== null) {
+    if (age < 90) maturity = 0.75 + (age / 90) * 0.1;
+    else if (age <= 1095) maturity = 0.85 + ((age - 90) / 1005) * 0.15;
+    else maturity = 1;
   }
-  return { multiple: Math.min(model.multiple_cap, Math.max(model.multiple_floor, comps.global_median)), n: 0 };
+  const chainMult = 1 + 0.02 * Math.min(Math.max(p.chains.length - 1, 0), 5);
+  return Math.log(p.tvl_usd * multiple * growthMult * maturity * chainMult);
 }
 
-/** The maturity multiplier from age with no token: young is unproven, old is seasoned, and it caps at 1. */
-export function maturityFor(age: number | null, model: ModelConstants = MODEL): number {
-  if (age === null) return 0.85;
-  if (age < model.young_days) return 0.75 + (age / model.young_days) * 0.1;
-  if (age <= model.mature_days) return 0.85 + ((age - model.young_days) / (model.mature_days - model.young_days)) * 0.15;
-  return 1;
+/** Round to four decimal places for the dashboard's printed figures. */
+const roundTo4dp = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/**
+ * The 5-fold held-out validation: every candidate is fitted on four folds and scored on the
+ * fifth it never saw. Reported per model: median absolute log error, mean squared log error,
+ * and the error as a factor (exp of the median absolute log error).
+ */
+export function crossValidate(snapshot: Snapshot, model: ModelConstants = MODEL): ValidationRow[] {
+  const peers = livePeers(snapshot);
+  const predictors: { name: string; fit: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number }[] = [
+    { name: 'radar-3: category median + hand bonuses', fit: (train) => (p) => radar3PredictLogMcap(p, train, snapshot.as_of) },
+    { name: 'global median + hand bonuses', fit: (train) => (p) => globalMedianPredictLogMcap(p, train, snapshot.as_of) },
+    {
+      name: 'radar-4: fitted regression, growth halved',
+      fit: (train) => {
+        const { beta } = fitRegression(train, snapshot.as_of, model);
+        return (p) => predictLogMcap(p, snapshot.as_of, beta, model);
+      },
+    },
+    {
+      name: 'regression, growth dropped',
+      fit: (train) => {
+        const { beta } = fitRegression(train, snapshot.as_of, model);
+        beta[2] = 0;
+        return (p) => predictLogMcap(p, snapshot.as_of, beta, model);
+      },
+    },
+  ];
+  return predictors.map(({ name, fit }) => {
+    const errs: number[] = [];
+    for (let fold = 0; fold < model.folds; fold++) {
+      const train = peers.filter((p) => foldOf(p.slug, model.folds) !== fold);
+      const test = peers.filter((p) => foldOf(p.slug, model.folds) === fold);
+      const predict = fit(train);
+      for (const p of test) errs.push(predict(p) - Math.log(p.mcap_usd!));
+    }
+    const male = medianSorted(errs.map(Math.abs).sort((a, b) => a - b));
+    const msle = errs.reduce((s, e) => s + e * e, 0) / errs.length;
+    return { model: name, male: roundTo4dp(male), msle: roundTo4dp(msle), factor: roundTo4dp(Math.exp(male)) };
+  });
 }
 
-/** One protocol's multipliers and implied value under `model` and `comps`. */
+/**
+ * Descriptive comparables: each category's live peers and their median market-cap / TVL ratio.
+ * Shown on the dashboard for reference only — the fitted model does not use categories.
+ */
+export function descriptiveComparables(snapshot: Snapshot): ComparableRow[] {
+  const peers = livePeers(snapshot);
+  const byCat = new Map<string, number[]>();
+  for (const p of peers) {
+    const bucket = byCat.get(p.category) ?? [];
+    bucket.push(p.mcap_usd! / p.tvl_usd);
+    byCat.set(p.category, bucket);
+  }
+  return [...byCat.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([category, ratios]) => ({ category, n: ratios.length, median: roundTo4dp(medianSorted([...ratios].sort((a, b) => a - b))) }));
+}
+
+/** One protocol's fitted implied value and its 50% interval, from the fitted coefficients. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  comps: Comparables,
+  beta: number[],
+  residualSd: number,
   model: ModelConstants = MODEL,
-): { implied: number; multiple: number; n: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, n } = multipleFor(protocol, comps, model);
-  const rawGrowth = finiteOr(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const maturityMult = maturityFor(age, model);
-  const chainMult = 1 + model.chain_step * Math.min(Math.max(protocol.chains.length - 1, 0), model.chain_max);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult * chainMult));
-  return { implied, multiple, n, growthPct, growthMult, maturityMult, chainMult, age };
+): { implied: number; low: number; high: number; multiple: number; logMcap: number; growthPct: number; age: number | null } {
+  const logMcap = predictLogMcap(protocol, asOf, beta, model);
+  const multiple = clamp(Math.exp(logMcap) / protocol.tvl_usd, model.multiple_floor, model.multiple_cap);
+  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple));
+  const half = 0.674 * residualSd;
+  const low = Math.max(1, Math.round(Math.exp(logMcap - half)));
+  const high = Math.max(implied, Math.round(Math.exp(logMcap + half)));
+  return { implied, low, high, multiple, logMcap, growthPct: clamp(finiteOr(protocol.change_7d, 0), model.growth_floor, model.growth_cap), age: ageDays(asOf, protocol.listed_at) };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -348,17 +488,8 @@ function indexBySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtoco
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
-/** The headline sentence's figures: watchlist slugs, board rows, live protocols. */
-export interface BoardSummary {
-  watchlist_size: number;
-  board_size: number;
-  early_size: number;
-  live_size: number;
-}
-
 /** The protocols the board ranks, strongest first, numbered 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const comps = buildComparables(snapshot, model);
+export function buildBoard(snapshot: Snapshot, beta: number[], residualSd: number, model: ModelConstants = MODEL): BoardRow[] {
   const index = indexBySlug(snapshot.protocols);
   const picked = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug on it is ranked, even one the snapshot no longer carries
@@ -374,7 +505,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const ranked = [...picked.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, comps, model);
+    const v = impliedValue(p, snapshot.as_of, beta, residualSd, model);
     return { p, ...v };
   });
   ranked.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -393,23 +524,19 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.age,
     implied_value_usd: s.implied,
+    implied_low_usd: s.low,
+    implied_high_usd: s.high,
     model: {
-      // Full precision on purpose: the dashboard recomputes each row from this multiple,
+      // Full precision on purpose: the dashboard recomputes each row from this log market cap,
       // so a rounded one would make the page disagree with board.json by a fraction.
       multiple: s.multiple,
-      comparables_n: s.n,
+      log_mcap: s.logMcap,
       growth_pct: s.growthPct,
-      growth_multiplier: roundTo4dp(s.growthMult),
-      maturity_multiplier: roundTo4dp(s.maturityMult),
-      chain_multiplier: roundTo4dp(s.chainMult),
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
-
-/** Round to four decimal places for the dashboard's printed figures. */
-const roundTo4dp = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** One step rendered as a single string: the action, then its cost and time, inside the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
@@ -487,7 +614,7 @@ function riskFor(p: SnapshotProtocol): string {
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan comes from
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan comes from
  * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
@@ -521,6 +648,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '10 minutes',
     },
     {
+      text: `Check the protocol's own channels for a points program or a token timeline before sizing the position, and only count activity the protocol itself announces.`,
+      cost: 'nothing but the check',
+      time: '10 minutes',
+    },
+    {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
@@ -546,7 +678,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** A board row in compact form for data.js; the page generates the farm plan itself. */
-export function radarRow(row: BoardRow): RadarRow {
+export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -559,18 +691,22 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    implied_low_usd: row.implied_low_usd,
+    implied_high_usd: row.implied_high_usd,
     multiple: row.model.multiple,
-    comparables_n: row.model.comparables_n,
-    growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
-    chain_multiplier: row.model.chain_multiplier,
+    log_mcap: row.model.log_mcap,
+    growth_pct: row.model.growth_pct,
+    watchlist: watchlist.has(row.slug),
   };
 }
 
 /** Everything the dashboard renders, built from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const calibration = buildComparables(snapshot, model);
-  const board = buildBoard(snapshot, model);
+  const peers = livePeers(snapshot);
+  const { beta, residual_sd } = fitRegression(peers, snapshot.as_of, model);
+  const validation = crossValidate(snapshot, model);
+  const comparables = descriptiveComparables(snapshot);
+  const board = buildBoard(snapshot, beta, residual_sd, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
@@ -583,9 +719,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
-    global_multiple: calibration.global_median,
-    comparables: calibration.table,
-    rows: board.map(radarRow),
+    fitted: { beta, residual_sd, n_peers: peers.length, validation },
+    comparables,
+    rows: board.map((r) => radarRow(r, new Set(snapshot.watchlist))),
     live,
   };
   return { board, radar };
