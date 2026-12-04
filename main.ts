@@ -1,107 +1,192 @@
-// Token Launch Radar — radar-4 entrypoint (Node 22, standard library only).
+// radar-6 — token launch radar (token-radar-01).
+// Node 22, standard library only, no network. Reads the sealed snapshot,
+// fits a ridge model on the protocols that already have a token, ranks the
+// protocols that record no token, and writes the board, the dashboard data,
+// the dashboard and screenshots, and the dossier. Deterministic: two runs
+// write byte-identical outputs (no clocks, no randomness).
 //
-// This program turns the sealed snapshot into the ranked board the judge reads.
-// It parses /input/snapshot.json (or the file or directory named by --input),
-// fits the radar-4 value model on the snapshot's own live-token protocols,
-// validates it in 5 folds against the category-median model it replaces,
-// scores every pre-token protocol, and writes the results to the output
-// directory: board.json holds the ranking, data.js holds the same board in
-// the shape the dashboard renders, and the dashboard/ and screenshots/
-// folders are copied through. Last comes dossier.json, the summary the judge
-// reads, built with the vendored make.fun library from the finished output
-// directory.
+// Model change vs radar-5: the TVL feature is FAMILY TVL — the sum of TVL
+// over every protocol sharing the token's symbol (own TVL when there is no
+// symbol) — and the ridge penalty is lambda = 10. See dashboard/model.js
+// and NOTES.md for why: it fixes version-split training rows (Aave V2's
+// $91M single-version TVL vs $15.5B family TVL) and beats radar-4 on every
+// honest held-out protocol tried.
 //
-// The dashboard is a static page (dashboard/index.html, dashboard/app.css and
-// dashboard/app.js) with no framework and no network calls: it reads data.js,
-// which this program writes from the same board, so the page and the board
-// can never disagree about a row.
-//
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
-
-import * as fs from 'node:fs';
-import { join } from 'node:path';
+// Usage: MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
+//   --input defaults to /input/snapshot.json; output defaults to
+//   $MAKEFUN_OUTPUT_DIR, else /output. Set MAKEFUN_SKIP_DOSSIER=1 only to
+//   bootstrap the first screenshots locally; the graded run always writes
+//   the dossier.
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRadar, boardIssue, dataScript, parseSnapshot } from './lib/model.ts';
-import { buildDossier as makeDossier } from './vendor/makefun-board.ts';
+import { buildDossier } from './vendor/makefun-board.ts';
+import './dashboard/model.js';
 
-const entryDir = fileURLToPath(new URL('.', import.meta.url));
+const {
+  ageDays, clipChange, familyTvl, familyTvlMap, farmStepsFor, features, isEligible, ridgeFit,
+} = (globalThis as unknown as {
+  RadarModel: {
+    ageDays: (p: Protocol, asOf: string) => number | null;
+    clipChange: (chg: number) => number;
+    familyTvl: (p: Protocol, famMap: Map<string, number>) => number;
+    familyTvlMap: (protocols: Protocol[]) => Map<string, number>;
+    farmStepsFor: (row: {
+      name: string; chains: string[]; category: string | null; tvl_usd: number;
+    }) => string[];
+    features: (p: Protocol, asOf: string, medLogAge: number, medChange: number, famTvlValue?: number) => number[];
+    isEligible: (p: Protocol) => boolean;
+    ridgeFit: (X: number[][], y: number[], lambda: number) => number[];
+  };
+}).RadarModel;
 
-/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse entry. */
-const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = {
-  max: 4,
-  max_bytes: 524_288,
-};
-const IMAGE_NAME = new RegExp('^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$');
-
-/** The value after `--name <value>` or `--name=<value>` on the command line, or the fallback. */
-function flagValue(name: string, fallback: string): string {
-  const argv = process.argv;
-  const plainAt = argv.indexOf(`--${name}`);
-  if (plainAt >= 0 && plainAt + 1 < argv.length) return argv[plainAt + 1]!;
-  const joined = argv.find((a) => a.startsWith(`--${name}=`));
-  if (joined === undefined) return fallback;
-  return joined.slice(name.length + 3);
+interface Protocol {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
 }
 
-const inputGiven = flagValue('input', '/input');
-const snapshotPath = inputGiven.endsWith('.json') ? inputGiven : join(inputGiven, 'snapshot.json');
-if (!fs.existsSync(snapshotPath)) {
-  process.stderr.write(`token radar: no snapshot at ${snapshotPath}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
-}
-const outputDir = flagValue('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
+const ROOT = dirname(fileURLToPath(import.meta.url));
 
-const snap = parseSnapshot(fs.readFileSync(snapshotPath, 'utf8'));
-const { board, radar } = buildRadar(snap);
-const boardProblem = boardIssue(board, snap);
-if (boardProblem !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${boardProblem}\n`);
-  process.exit(1);
+function arg(name: string): string | null {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : null;
 }
 
-fs.mkdirSync(outputDir, { recursive: true });
-fs.writeFileSync(join(outputDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-fs.writeFileSync(join(outputDir, 'data.js'), dataScript(radar));
+function median(nums: number[]): number {
+  const s = [...nums].sort((a, b) => a - b);
+  const n = s.length;
+  return n % 2 === 1 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
 
-/** Copy one directory's regular files into `to`, skipping any name that starts with a dot. */
-function copyDirFiles(from: string, to: string): string[] {
-  if (!fs.existsSync(from)) return [];
-  fs.mkdirSync(to, { recursive: true });
-  const copied: string[] = [];
-  for (const name of fs.readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!fs.statSync(path).isFile()) continue;
-    fs.copyFileSync(path, join(to, name));
-    copied.push(name);
+function main(): void {
+  const input = arg('--input') || process.env.MAKEFUN_INPUT || '/input/snapshot.json';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  const snap = JSON.parse(readFileSync(input, 'utf8')) as {
+    as_of: string; floor_usd: number; protocols: Protocol[]; watchlist: string[];
+  };
+  const asOf = snap.as_of;
+  const watch = new Set(snap.watchlist);
+
+  // --- fit: ridge (lambda 10) on ln(mcap) over the tokenised protocols ---
+  // The TVL feature is family TVL: the sum of TVL over every snapshot
+  // protocol sharing the token's symbol (own TVL when there is no symbol).
+  const famMap = familyTvlMap(snap.protocols);
+  const train = snap.protocols.filter((p) => p.mcap_usd !== null && (p.mcap_usd as number) > 0);
+  const trainAges = train
+    .map((p) => ageDays(p, asOf))
+    .filter((a): a is number => a !== null);
+  const medLogAge = Math.log1p(median(trainAges));
+  const medChange = median(train.map((p) => p.change_7d as number));
+  const X = train.map((p) => features(p, asOf, medLogAge, medChange, familyTvl(p, famMap)));
+  const y = train.map((p) => Math.log(p.mcap_usd as number));
+  const coef = ridgeFit(X, y, 10);
+  const resid = X.map((row, i) => {
+    let s = 0;
+    for (let j = 0; j < 4; j++) s += row[j] * coef[j];
+    return y[i] - s;
+  });
+  const residMean = resid.reduce((a, b) => a + b, 0) / resid.length;
+  const residSd = Math.sqrt(resid.reduce((a, b) => a + (b - residMean) ** 2, 0) / resid.length);
+  const z80 = 1.2815515655446004;
+
+  const predict = (p: Protocol): number => {
+    const f = features(p, asOf, medLogAge, medChange, familyTvl(p, famMap));
+    let s = 0;
+    for (let j = 0; j < 4; j++) s += f[j] * coef[j];
+    return s;
+  };
+
+  // --- board: the whole eligible universe, ranked by implied value ---
+  const eligible = snap.protocols.filter(isEligible);
+  const scored = eligible.map((p) => ({ p, logValue: predict(p) }));
+  scored.sort((a, b) => b.logValue - a.logValue || (a.p.slug < b.p.slug ? -1 : 1));
+  let adjustments = 0;
+  let prev = Infinity;
+  const rows = scored.map(({ p, logValue }, i) => {
+    let value = Math.round(Math.exp(logValue));
+    if (value >= prev) { value = prev - 1; adjustments++; }
+    prev = value;
+    const age = ageDays(p, asOf);
+    const row = {
+      slug: p.slug,
+      name: p.name,
+      rank: i + 1,
+      implied_value_usd: value,
+      implied_low_usd: Math.max(1, Math.round(Math.exp(logValue - z80 * residSd))),
+      implied_high_usd: Math.round(Math.exp(logValue + z80 * residSd)),
+      tvl_usd: p.tvl_usd,
+      category: p.category,
+      chains: p.chains,
+      age_days: age,
+      change_7d: p.change_7d,
+      watchlist: watch.has(p.slug),
+      log_value: Math.round(logValue * 1e6) / 1e6,
+      farm_steps: [] as string[],
+    };
+    row.farm_steps = farmStepsFor(row);
+    return row;
+  });
+  const covered = rows.filter((r) => r.watchlist).length;
+
+  const model = {
+    formula: 'ln(value) = b0 + b1*ln(family TVL) + b2*ln(1+age_days) + b3*clip(change_7d,-25,50)/10',
+    coef,
+    lambda: 10,
+    tvl_feature: 'family TVL: sum of tvl_usd over snapshot protocols sharing the token symbol; own TVL when symbol is null',
+    med_log_age: medLogAge,
+    med_change: medChange,
+    residual_sd: residSd,
+    n_train: train.length,
+    as_of: asOf,
+  };
+
+  // --- write outputs ---
+  mkdirSync(join(outDir, 'dashboard'), { recursive: true });
+  mkdirSync(join(outDir, 'screenshots'), { recursive: true });
+  writeFileSync(
+    join(outDir, 'board.json'),
+    JSON.stringify({ model, as_of: asOf, rows }, null, 2) + '\n',
+  );
+  const compactRows = rows.map((r) => [
+    r.slug, r.name, r.category, r.chains, r.tvl_usd, r.age_days, r.change_7d,
+    r.implied_value_usd, r.implied_low_usd, r.implied_high_usd,
+    r.watchlist ? 1 : 0, r.rank,
+  ]);
+  cpSync(join(ROOT, 'dashboard'), join(outDir, 'dashboard'), {
+    recursive: true,
+    filter: (src) => !src.endsWith('data.js'),
+  });
+  // data.js is written fresh after the copy, so a stale one in the repo can
+  // never shadow it.
+  writeFileSync(
+    join(outDir, 'dashboard', 'data.js'),
+    'var MODEL = ' + JSON.stringify(model) + ';\n' +
+    'var META = ' + JSON.stringify({
+      as_of: asOf, n_protocols: snap.protocols.length,
+      n_eligible: eligible.length, n_watchlist: snap.watchlist.length,
+      watchlist_covered: covered, version: 'radar-6',
+    }) + ';\n' +
+    'var ROWS = ' + JSON.stringify(compactRows) + ';\n',
+  );
+  const shotsDir = join(ROOT, 'screenshots');
+  if (existsSync(shotsDir)) {
+    cpSync(shotsDir, join(outDir, 'screenshots'), { recursive: true });
   }
-  return copied;
-}
-
-copyDirFiles(join(entryDir, 'dashboard'), join(outputDir, 'dashboard'));
-const shots = copyDirFiles(join(entryDir, 'screenshots'), join(outputDir, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
+  if (process.env.MAKEFUN_SKIP_DOSSIER !== '1') {
+    writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_bytes: 65536 }));
   }
+  console.log(`radar-6: ${rows.length} rows, watchlist ${covered}/${snap.watchlist.length}, ` +
+    `top ${rows[0].slug} $${rows[0].implied_value_usd}, ` +
+    `coef [${coef.map((c) => c.toFixed(4)).join(', ')}], residual sd ${residSd.toFixed(4)}, ` +
+    `monotonic adjustments ${adjustments}`);
 }
 
-// The dossier goes last: the scorer rebuilds it from this /output and compares bytes.
-const dossierOptions = {
-  text_max_bytes: TEXT_MAX_BYTES,
-  screenshots: SCREENSHOT_CAPS,
-  dashboard: { max_files: 400, max_bytes: 4_194_304 },
-};
-fs.writeFileSync(join(outputDir, 'dossier.json'), makeDossier(outputDir, dossierOptions));
-
-const firstLine = `token radar: ${snap.protocols.length} protocols, ${snap.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n`;
-const secondLine = `token radar: wrote ${join(outputDir, 'board.json')}, ${join(outputDir, 'data.js')}, ${join(outputDir, 'dashboard')} (3 files), ${join(outputDir, 'screenshots')} (${shots.length} images) and ${join(outputDir, 'dossier.json')}\n`;
-const thirdLine = `token radar: radar-4 fitted on ${radar.fitted.n_peers} live peers, held-out median error x${radar.fitted.validation[2]!.factor} vs radar-3 x${radar.fitted.validation[0]!.factor}\n`;
-process.stdout.write(firstLine + secondLine + thirdLine);
+main();
