@@ -1,15 +1,40 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar: pre-token protocols ranked by implied value</title>
-<link rel="stylesheet" href="app.css">
+<title>Token Launch Radar — radar-6</title>
+<link rel="stylesheet" href="./app.css">
 </head>
 <body>
-<a class="skip" href="#board">Skip to the board</a>
-<main id="board" tabindex="-1" aria-busy="true"></main>
-<script src="../data.js"></script>
-<script src="app.js"></script>
+<header class="top">
+  <div class="brand"><span class="dot"></span> TOKEN LAUNCH RADAR <span class="ver">radar-6</span></div>
+  <h1>Which pre-token protocol is worth farming next?</h1>
+  <p class="sub" id="subtitle">Ranked by implied launch value, fitted from the snapshot's own figures. No token is guaranteed for any protocol here.</p>
+  <div class="stats" id="stats"></div>
+</header>
+<section class="method">
+  <h2>How the value is worked out</h2>
+  <p id="method">Implied value = exp(b0 + b1&middot;ln(family TVL) + b2&middot;ln(1 + age in days) + b3&middot;clip(7-day TVL change, &minus;25, +50) / 10), a ridge regression (lambda = 10) fitted at run time on the snapshot's 128 protocols that already have a token, so the model re-fits from whatever snapshot it is given and never from a hardcoded list of names. Family TVL is the sum of TVL over every protocol sharing the token's symbol; a protocol with no token takes its own TVL. The board ranks only protocols that record no token and are not a wrapped, staked or bridged product or a centralised exchange, under the watchlist's own exclusion rule. Each value carries an 80% prediction interval: the honest range is wide, because token values vary enormously at the same TVL.</p>
+</section>
+<section class="controls">
+  <label>Search <input id="q" type="search" placeholder="name or slug"></label>
+  <label>Category <select id="cat"><option value="">All categories</option></select></label>
+  <label>Min TVL <select id="minTvl"><option value="0">Any</option><option value="50000000">$50M+</option><option value="200000000">$200M+</option><option value="500000000">$500M+</option></select></label>
+  <label class="check"><input id="wl" type="checkbox"> Watchlist only (40)</label>
+  <label>Sort <select id="sort"><option value="value">Implied value</option><option value="tvl">TVL</option><option value="chg">7-day change</option><option value="age">Age</option><option value="name">Name</option></select></label>
+  <span class="count" id="count"></span>
+</section>
+<main>
+  <table id="board">
+    <thead><tr><th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7-day</th><th>Age</th><th>Implied value</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="foot">Implied value is this entry's own claim, never make.fun's. "Records no token" means DefiLlama's record carries no token for the protocol; it is not proof that none exists. Farm steps are suggestions, not financial advice; never deposit more than you can afford to lose.</p>
+</main>
+<dialog id="detail"></dialog>
+<script src="./model.js"></script>
+<script src="./data.js"></script>
+<script src="./app.js"></script>
 </body>
 </html>
